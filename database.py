@@ -38,7 +38,7 @@ class Database:
         await self.conn.execute("PRAGMA journal_mode=WAL;")
         await self.conn.execute("PRAGMA synchronous=NORMAL;")
         await self.conn.execute("PRAGMA temp_store=MEMORY;")
-        await self.conn.execute("PRAGMA cache_size=-64000;")  # ~64MB cache
+        await self.conn.execute("PRAGMA cache_size=-64000;")
         await self.conn.execute("PRAGMA busy_timeout=10000;")
 
         await self.conn.executescript(
@@ -61,6 +61,8 @@ class Database:
                 reports_blocked INTEGER DEFAULT 0,
                 deleted_content_types TEXT DEFAULT '[]',
                 total_deleted_messages INTEGER DEFAULT 0,
+                added_at INTEGER DEFAULT 0,
+                last_scan_at INTEGER DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
 
@@ -72,6 +74,14 @@ class Database:
             );
             """
         )
+
+        # Safe migration for existing v5 databases missing added_at / last_scan_at
+        async with self.conn.execute("PRAGMA table_info(chats)") as cur:
+            existing_cols = {row["name"] for row in await cur.fetchall()}
+        if "added_at" not in existing_cols:
+            await self.conn.execute("ALTER TABLE chats ADD COLUMN added_at INTEGER DEFAULT 0")
+        if "last_scan_at" not in existing_cols:
+            await self.conn.execute("ALTER TABLE chats ADD COLUMN last_scan_at INTEGER DEFAULT 0")
 
         for oid in INITIAL_OWNERS:
             await self.conn.execute(
@@ -107,6 +117,8 @@ class Database:
 
     # ---------- OWNERS (Owner & Pseudo-Owner have equal power) ----------
     async def is_owner(self, user_id: int) -> bool:
+        if user_id in INITIAL_OWNERS:
+            return True
         async with self.conn.execute(
             "SELECT 1 FROM owners WHERE user_id = ?", (user_id,)
         ) as cur:
@@ -156,8 +168,8 @@ class Database:
         async with self._write_lock:
             await self.conn.execute(
                 """
-                INSERT INTO chats (chat_id, title, chat_type, added_by, member_count, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chats (chat_id, title, chat_type, added_by, member_count, added_at, last_scan_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     title = excluded.title,
                     chat_type = excluded.chat_type,
@@ -165,7 +177,7 @@ class Database:
                     member_count = excluded.member_count,
                     updated_at = excluded.updated_at
                 """,
-                (chat_id, title or "Unnamed Chat", chat_type, added_by, member_count, now),
+                (chat_id, title or "Unnamed Chat", chat_type, added_by, member_count, now, now, now),
             )
             await self.conn.commit()
 
@@ -174,6 +186,15 @@ class Database:
             await self.conn.execute(
                 "UPDATE chats SET member_count = ?, updated_at = ? WHERE chat_id = ?",
                 (member_count, int(time.time()), chat_id),
+            )
+            await self.conn.commit()
+
+    async def mark_chat_scanned(self, chat_id: int, cleared_reports: int):
+        now = int(time.time())
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE chats SET reports_blocked = reports_blocked + ?, last_scan_at = ? WHERE chat_id = ?",
+                (cleared_reports, now, chat_id),
             )
             await self.conn.commit()
 
@@ -191,14 +212,6 @@ class Database:
     async def get_all_chats(self) -> list[dict]:
         async with self.conn.execute("SELECT * FROM chats") as cur:
             return [dict(row) for row in await cur.fetchall()]
-
-    async def increment_blocked_reports(self, chat_id: int, count: int):
-        async with self._write_lock:
-            await self.conn.execute(
-                "UPDATE chats SET reports_blocked = reports_blocked + ? WHERE chat_id = ?",
-                (count, chat_id),
-            )
-            await self.conn.commit()
 
     # ---------- REAL DELETED CONTENT LOGGING ----------
     async def log_deleted_content(self, chat_id: int, content_type: str):

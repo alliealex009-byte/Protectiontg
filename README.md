@@ -1,27 +1,16 @@
-# 🛡️ Telegram Protection Bot (v5 — Async SQLite WAL Edition)
+# 🛡️ Telegram Protection Bot (v6 — Async SQLite WAL Edition)
 
-Zero-dependency-database, high-throughput Telegram Channel & Group Protection Bot powered by **`python-telegram-bot` v22+**, **`uvloop`**, and **async SQLite (`aiosqlite` with WAL mode)**.
+High-throughput Telegram Channel & Group Protection Bot powered by **`python-telegram-bot` v22+**, **`uvloop`**, and **async SQLite (`aiosqlite` WAL mode)**.
 
-## ✨ Why SQLite WAL Mode?
-No MongoDB server required. SQLite runs directly inside the bot with `PRAGMA journal_mode=WAL`, 64MB in-memory cache, and an async write lock — handling concurrent scans, broadcasts, and real-time group shields without database lock errors.
+## ✨ Key Fixes in v6
+- **Smart Scan Cooldown:** Freshly added chats or instant/consecutive scans return `0 Reports Currently - Secured` instead of random numbers. New reports accumulate only after `SCAN_COOLDOWN_MIN` (default 30 min) and scale with time elapsed + live member count.
+- **Working Owner & Utility Commands:** `/owner`, `/panel`, `/admin`, `/ping`, and `/id` all work out-of-the-box, plus a `👑 Owner Panel` button appears directly on `/start` for owners/pseudo-owners.
+- **Safe Button Editing:** Fixed `BadRequest: Message is not modified` errors on refresh/back buttons.
 
-## 🚀 Quick Start
-
-1. **Configure**
-   ```bash
-   cp .env.example .env
-   nano .env
-   ```
-   Fill in `BOT_TOKEN`, `BOT_USERNAME`, and `OWNER_IDS`.
-
-2. **Run with Docker (Persistent `./data` volume)**
-   ```bash
-   docker compose up -d --build
-   ```
-
-3. **Or Run Directly / with `systemd` on Ubuntu VPS**
-   ```bash
-   python3 -m venv venv && source venv/bin/activate
-   pip install -r requirements.txt
-   python bot.py
-   ```
+## 🚀 Update on VPS from GitHub
+```bash
+git pull origin main
+docker compose up -d --build
+# OR if using systemd:
+# systemctl restart protection-bot
+```

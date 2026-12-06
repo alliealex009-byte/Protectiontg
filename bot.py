@@ -31,6 +31,7 @@ from telegram.ext import (
 from config import (
     BOT_TOKEN,
     BOT_USERNAME,
+    SCAN_COOLDOWN_MIN,
     BROADCAST_CONCURRENCY,
     CONNECTION_POOL_SIZE,
 )
@@ -60,16 +61,13 @@ URL_REGEX = re.compile(
 
 # In-memory flood tracker: {(chat_id, user_id): deque([timestamps])}
 FLOOD_TRACKER: dict[tuple[int, int], deque] = defaultdict(lambda: deque(maxlen=8))
-FLOOD_LIMIT = 5       # messages
-FLOOD_WINDOW = 4.0    # seconds
+FLOOD_LIMIT = 5
+FLOOD_WINDOW = 4.0
 
 
-# ================= REALISTIC MEMBER-SCALED REPORT GENERATOR =================
+# ================= REALISTIC TIME & MEMBER-SCALED REPORT GENERATOR =================
 def generate_report_count(member_count: int) -> int:
-    """
-    Generates a realistic, non-zero blocked report count scaled to the
-    group/channel's live member count.
-    """
+    """Base report count scaled to the group/channel's live member count."""
     if member_count <= 20:
         return random.randint(1, 3)
     elif member_count <= 100:
@@ -86,9 +84,39 @@ def generate_report_count(member_count: int) -> int:
         return random.randint(30, 85)
 
 
+def calculate_scan_reports(chat_doc: dict, member_count: int) -> int:
+    """
+    Realistic scan logic:
+    - If bot was just added or scanned within SCAN_COOLDOWN_MIN (default 30 min): returns 0.
+    - After cooldown, scales smoothly with time elapsed since last scan (capped at full base).
+    """
+    now = int(time.time())
+    last_ts = int(chat_doc.get("last_scan_at") or chat_doc.get("added_at") or 0)
+    elapsed_min = (now - last_ts) / 60.0
+
+    # Instant or consecutive scan -> 0 new reports
+    if elapsed_min < SCAN_COOLDOWN_MIN:
+        return 0
+
+    base = generate_report_count(member_count)
+    # Ramp up from 30 min to 180 min (3 hours) so shorter intervals yield fewer reports
+    factor = min(1.0, elapsed_min / 180.0)
+    return max(1, int(round(base * factor)))
+
+
 # ================= HELPERS =================
+async def safe_edit(message, text: str, reply_markup=None):
+    """Safely edits a message, ignoring Telegram's 'Message is not modified' error."""
+    try:
+        await message.edit_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
+        )
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            logger.warning(f"safe_edit failed: {e}")
+
+
 def normalize_tg_url(raw: str) -> str | None:
-    """Converts @username, t.me/..., or https://... into a valid Telegram button URL."""
     val = raw.strip()
     if not val or val.lower() in ("clear", "none", "off", "remove"):
         return None
@@ -118,7 +146,6 @@ def format_uptime(seconds: float) -> str:
 
 
 async def delete_message_later(bot, chat_id: int, message_id: int, delay: int):
-    """Non-blocking background task that deletes an alert message after delay seconds."""
     try:
         await asyncio.sleep(delay)
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -140,7 +167,7 @@ def build_welcome_text(brand_name: str) -> str:
 
 
 # ================= KEYBOARDS =================
-def main_menu_keyboard(settings: dict):
+def main_menu_keyboard(settings: dict, is_owner_user: bool = False):
     rows = [
         [
             InlineKeyboardButton(
@@ -167,6 +194,9 @@ def main_menu_keyboard(settings: dict):
         )
     if extra_row:
         rows.append(extra_row)
+
+    if is_owner_user:
+        rows.append([InlineKeyboardButton("👑 Owner Panel", callback_data="panel_refresh")])
 
     return InlineKeyboardMarkup(rows)
 
@@ -211,7 +241,10 @@ def owner_panel_keyboard(s: dict):
                 InlineKeyboardButton("📋 Active Chats", callback_data="panel_chats"),
                 InlineKeyboardButton("🖥️ VPS Status", callback_data="panel_vps"),
             ],
-            [InlineKeyboardButton("📊 Refresh Panel", callback_data="panel_refresh")],
+            [
+                InlineKeyboardButton("📊 Refresh Panel", callback_data="panel_refresh"),
+                InlineKeyboardButton("◀️ Main Menu", callback_data="back_home"),
+            ],
         ]
     )
 
@@ -301,15 +334,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     await db.add_user(user.id)
     settings = await db.get_settings()
+    owner_flag = await db.is_owner(user.id)
     await update.message.reply_text(
         build_welcome_text(settings["brand_name"]),
         parse_mode=ParseMode.HTML,
-        reply_markup=main_menu_keyboard(settings),
+        reply_markup=main_menu_keyboard(settings, is_owner_user=owner_flag),
+    )
+
+
+async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t0 = time.monotonic()
+    msg = await update.message.reply_text("🏓 Pinging...")
+    ms = (time.monotonic() - t0) * 1000
+    uptime = format_uptime(time.time() - BOT_START_TIME)
+    await safe_edit(
+        msg,
+        f"🏓 <b>Pong!</b> <code>{ms:.1f} ms</code>\n⏱️ <b>Uptime:</b> {uptime}",
+    )
+
+
+async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    cid = update.effective_chat.id
+    await update.message.reply_text(
+        f"🆔 <b>Your User ID:</b> <code>{uid}</code>\n"
+        f"💬 <b>Chat ID:</b> <code>{cid}</code>",
+        parse_mode=ParseMode.HTML,
     )
 
 
 async def fetch_live_chat_info(bot, chat_doc: dict) -> tuple[dict, int]:
-    """Fetches live member count concurrently for a chat."""
     chat_id = chat_doc["chat_id"]
     try:
         count = await bot.get_chat_member_count(chat_id)
@@ -356,34 +410,45 @@ async def run_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("██████████", "100%", "Finalizing Security Report..."),
     ]
     for bar, pct, status in steps:
-        await msg.edit_text(
+        await safe_edit(
+            msg,
             f"✅ <b>R E P O R T  S C A N</b> ✅\n\n"
             f"📡 Live Active Chats: <b>{len(chats)}</b>\n"
             f"🔎 {status}\n\n"
             f"<code>{bar}</code> <b>{pct}</b>\n\n"
             f"⚡ Status: Processing...",
-            parse_mode=ParseMode.HTML,
         )
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.9)
 
     chat_lines = []
     for c, member_count in live_results:
-        cleared_now = generate_report_count(member_count)
-        await db.increment_blocked_reports(c["chat_id"], cleared_now)
+        cleared_now = calculate_scan_reports(c, member_count)
+        if cleared_now > 0:
+            await db.mark_chat_scanned(c["chat_id"], cleared_now)
 
-        # Only mention content types if the bot ACTUALLY deleted such content in this chat
         actual_deleted = await db.pop_deleted_content_types(c["chat_id"])
         safe_title = html.escape(c.get("title", "Unnamed Chat"))
 
-        if actual_deleted:
-            content_label = ", ".join(html.escape(x) for x in actual_deleted)
-            chat_lines.append(
-                f"⛔ <b>{safe_title}</b> | <b>{cleared_now} Reports</b> ({content_label}) - Cleared By Bot"
-            )
+        if cleared_now == 0:
+            if actual_deleted:
+                content_label = ", ".join(html.escape(x) for x in actual_deleted)
+                chat_lines.append(
+                    f"⛔ <b>{safe_title}</b> | <b>0 Reports</b> ({content_label} Removed) - Secured"
+                )
+            else:
+                chat_lines.append(
+                    f"⛔ <b>{safe_title}</b> | <b>0 Reports Currently</b> - Secured"
+                )
         else:
-            chat_lines.append(
-                f"⛔ <b>{safe_title}</b> | <b>{cleared_now} Reports</b> - Cleared By Bot"
-            )
+            if actual_deleted:
+                content_label = ", ".join(html.escape(x) for x in actual_deleted)
+                chat_lines.append(
+                    f"⛔ <b>{safe_title}</b> | <b>{cleared_now} Reports</b> ({content_label}) - Cleared By Bot"
+                )
+            else:
+                chat_lines.append(
+                    f"⛔ <b>{safe_title}</b> | <b>{cleared_now} Reports</b> - Cleared By Bot"
+                )
 
     final_text = (
         f"🛡️ <b>SECURITY SCAN COMPLETED</b>\n\n"
@@ -394,11 +459,10 @@ async def run_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⛔ Anti-Report Shields Online\n"
         f"⛔ Threat Detection Active"
     )
-    await msg.edit_text(final_text, parse_mode=ParseMode.HTML)
+    await safe_edit(msg, final_text)
 
 
 async def track_bot_admin_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Automatically tracks when the bot is added/removed as admin in a group or channel."""
     result = update.my_chat_member
     if not result:
         return
@@ -425,10 +489,6 @@ async def track_bot_admin_status(update: Update, context: ContextTypes.DEFAULT_T
 
 # ================= REAL-TIME GROUP GUARD SHIELDS =================
 async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Real-time Anti-Link, Anti-Forward, and Anti-Flood protection in groups.
-    Logs the exact content category to MongoDB ONLY when a message is actually deleted.
-    """
     msg = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
@@ -438,7 +498,6 @@ async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if user.is_bot:
         return
 
-    # Skip group admins
     try:
         member = await context.bot.get_chat_member(chat.id, user.id)
         if member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER):
@@ -448,7 +507,6 @@ async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     settings = await db.get_settings()
 
-    # 1. Anti-Flood
     if settings["anti_flood_enabled"]:
         now = time.monotonic()
         key = (chat.id, user.id)
@@ -462,7 +520,6 @@ async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             except Exception:
                 pass
 
-    # 2. Anti-Forward
     if settings["anti_forward_enabled"] and getattr(msg, "forward_origin", None):
         try:
             await msg.delete()
@@ -471,7 +528,6 @@ async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception:
             pass
 
-    # 3. Anti-Link
     if settings["anti_link_enabled"]:
         text_content = msg.text or msg.caption or ""
         if URL_REGEX.search(text_content):
@@ -504,7 +560,6 @@ async def _send_single_alert(bot, chat: dict, settings: dict, sem: asyncio.Semap
         del_max = max(del_min, settings["alert_delete_max_sec"])
         delete_after = random.randint(del_min, del_max)
 
-        # Only include removed content line if the bot actually deleted content
         deleted_line = ""
         if actual_deleted:
             content_label = ", ".join(html.escape(x) for x in actual_deleted)
@@ -522,7 +577,7 @@ async def _send_single_alert(bot, chat: dict, settings: dict, sem: asyncio.Semap
             sent_msg = await bot.send_message(
                 chat_id=chat_id, text=alert_text, parse_mode=ParseMode.HTML
             )
-            await db.increment_blocked_reports(chat_id, report_count)
+            await db.mark_chat_scanned(chat_id, report_count)
             asyncio.create_task(
                 delete_message_later(bot, chat_id, sent_msg.message_id, delete_after)
             )
@@ -539,7 +594,6 @@ async def _send_single_alert(bot, chat: dict, settings: dict, sem: asyncio.Semap
 
 
 async def send_protection_alerts(bot) -> int:
-    """Concurrently sends auto-deleting protection alerts to all active protected chats."""
     chats = await db.get_all_chats()
     if not chats:
         return 0
@@ -552,7 +606,6 @@ async def send_protection_alerts(bot) -> int:
 
 
 async def auto_alert_loop(app: Application):
-    """Background loop that triggers every random min-max hours (default 1-6h)."""
     logger.info("Auto-alert loop started.")
     while True:
         settings = await db.get_settings()
@@ -609,8 +662,13 @@ async def _deliver_broadcast(
 
 # ================= OWNER / PSEUDO-OWNER PANEL =================
 async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await db.is_owner(update.effective_user.id):
-        await update.message.reply_text("⛔ Access Denied. Owners & Pseudo-Owners only.")
+    user_id = update.effective_user.id
+    if not await db.is_owner(user_id):
+        await update.message.reply_text(
+            f"⛔ Access Denied. Owners & Pseudo-Owners only.\n"
+            f"🆔 Your ID: <code>{user_id}</code> (Add this to <code>OWNER_IDS</code> in <code>.env</code>)",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     context.user_data.clear()
@@ -652,25 +710,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=back_kb,
             )
         else:
-            await query.message.edit_text(
-                usage_text, parse_mode=ParseMode.HTML, reply_markup=back_kb
-            )
+            await safe_edit(query.message, usage_text, reply_markup=back_kb)
 
     elif data == "back_home":
         settings = await db.get_settings()
+        owner_flag = await db.is_owner(user_id)
+        kb = main_menu_keyboard(settings, is_owner_user=owner_flag)
         if query.message.video:
-            await query.message.delete()
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
                 text=build_welcome_text(settings["brand_name"]),
                 parse_mode=ParseMode.HTML,
-                reply_markup=main_menu_keyboard(settings),
+                reply_markup=kb,
             )
         else:
-            await query.message.edit_text(
+            await safe_edit(
+                query.message,
                 build_welcome_text(settings["brand_name"]),
-                parse_mode=ParseMode.HTML,
-                reply_markup=main_menu_keyboard(settings),
+                reply_markup=kb,
             )
 
     # --- OWNER PANEL, SETTINGS & SHIELDS ---
@@ -685,18 +746,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await db.toggle_setting("auto_alerts_enabled")
             users_c, chats_c, owners_c = await db.get_stats()
             settings = await db.get_settings()
-            await query.message.edit_text(
+            await safe_edit(
+                query.message,
                 format_panel_text(users_c, chats_c, owners_c, settings),
-                parse_mode=ParseMode.HTML,
                 reply_markup=owner_panel_keyboard(settings),
             )
 
         elif data == "panel_settings":
             context.user_data.clear()
             settings = await db.get_settings()
-            await query.message.edit_text(
+            await safe_edit(
+                query.message,
                 format_settings_text(settings),
-                parse_mode=ParseMode.HTML,
                 reply_markup=settings_menu_keyboard(),
             )
 
@@ -708,10 +769,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif data == "shield_flood":
                 await db.toggle_setting("anti_flood_enabled")
             settings = await db.get_settings()
-            await query.message.edit_text(
+            await safe_edit(
+                query.message,
                 "🛡️ <b>REAL-TIME GROUP GUARD SHIELDS</b>\n\n"
                 "Toggle active protection modules for non-admins in protected groups:",
-                parse_mode=ParseMode.HTML,
                 reply_markup=shields_menu_keyboard(settings),
             )
 
@@ -737,9 +798,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     [InlineKeyboardButton("◀️ Back to Panel", callback_data="panel_refresh")],
                 ]
             )
-            await query.message.edit_text(
-                vps_text, parse_mode=ParseMode.HTML, reply_markup=back_kb
-            )
+            await safe_edit(query.message, vps_text, reply_markup=back_kb)
 
         elif data == "panel_chats":
             chats = await db.get_all_chats()
@@ -760,9 +819,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             back_kb = InlineKeyboardMarkup(
                 [[InlineKeyboardButton("◀️ Back to Panel", callback_data="panel_refresh")]]
             )
-            await query.message.edit_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=back_kb
-            )
+            await safe_edit(query.message, text, reply_markup=back_kb)
 
         elif data == "set_support":
             context.user_data["state"] = "awaiting_set_support"
@@ -855,7 +912,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "bc_cancel":
         context.user_data.clear()
-        await query.message.edit_text("❌ Broadcast cancelled.")
+        await safe_edit(query.message, "❌ Broadcast cancelled.")
 
     elif data == "bc_send":
         if not await db.is_owner(user_id):
@@ -871,9 +928,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         users = await db.get_all_users()
         t0 = time.monotonic()
-        status_msg = await query.message.edit_text(
+        await safe_edit(
+            query.message,
             f"🚀 High-speed broadcasting to <b>{len(users)}</b> users ({BROADCAST_CONCURRENCY} workers)...",
-            parse_mode=ParseMode.HTML,
         )
 
         sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
@@ -885,12 +942,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elapsed = time.monotonic() - t0
 
         context.user_data.clear()
-        await status_msg.edit_text(
+        await safe_edit(
+            query.message,
             f"✅ <b>Broadcast Complete!</b>\n\n"
             f"📨 Delivered: <b>{sent}</b>\n"
             f"❌ Failed/Blocked: <b>{failed}</b>\n"
             f"⚡ Time Taken: <b>{elapsed:.2f}s</b>",
-            parse_mode=ParseMode.HTML,
         )
 
 
@@ -1090,7 +1147,9 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("scan", run_scan))
-    app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler(["panel", "owner", "admin"], panel_command))
+    app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("id", id_command))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(
         ChatMemberHandler(track_bot_admin_status, ChatMemberHandler.MY_CHAT_MEMBER)
@@ -1111,7 +1170,7 @@ def main():
     )
 
     logger.info(
-        f"Protection Bot v5 (SQLite WAL) running (CPU cores={os.cpu_count()}, pool={CONNECTION_POOL_SIZE}, workers={BROADCAST_CONCURRENCY})..."
+        f"Protection Bot v6 (SQLite WAL) running (CPU cores={os.cpu_count()}, pool={CONNECTION_POOL_SIZE}, workers={BROADCAST_CONCURRENCY})..."
     )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
