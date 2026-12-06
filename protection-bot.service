@@ -1,0 +1,14 @@
+[Unit]
+Description=Telegram Protection Bot (SQLite WAL + High-Performance VPS)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/protection-bot
+ExecStart=/root/protection-bot/venv/bin/python -u /root/protection-bot/bot.py
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

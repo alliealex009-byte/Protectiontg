@@ -1,35 +1,27 @@
-# 🛡️ Telegram Protection Bot
+# 🛡️ Telegram Protection Bot (v5 — Async SQLite WAL Edition)
 
-A full-featured asynchronous Telegram Channel & Group Protection Bot backed by **MongoDB (`motor`)** and **`python-telegram-bot` v22+**.
+Zero-dependency-database, high-throughput Telegram Channel & Group Protection Bot powered by **`python-telegram-bot` v22+**, **`uvloop`**, and **async SQLite (`aiosqlite` with WAL mode)**.
 
-## ✨ Features
-- **Channel & Group Tracking:** Automatically detects when added/removed as admin.
-- **Interactive Security Scan (`/scan`):** Live progress bar animation and active chat verification.
-- **Auto Random 1–6 Hour Alerts:** Automatically posts randomized security alerts (e.g., *(PROTECTIONBOT) saved your channel/group from 5 reports*) to protected chats, with an ON/OFF toggle and manual test button in `/panel`.
-- **Equal-Power Owner & Pseudo-Owner System:** Both have identical permissions and can add/remove pseudo-owners dynamically via `/panel`.
-- **Rich Broadcasting:** Broadcast plain text, single image + caption, or multi-image albums (up to 10 photos) + text to all bot users.
+## ✨ Why SQLite WAL Mode?
+No MongoDB server required. SQLite runs directly inside the bot with `PRAGMA journal_mode=WAL`, 64MB in-memory cache, and an async write lock — handling concurrent scans, broadcasts, and real-time group shields without database lock errors.
 
 ## 🚀 Quick Start
 
-1. **Clone & Configure**
+1. **Configure**
    ```bash
    cp .env.example .env
    nano .env
    ```
-   Fill in `BOT_TOKEN`, `BOT_USERNAME`, `MONGO_URL`, and `OWNER_IDS`.
+   Fill in `BOT_TOKEN`, `BOT_USERNAME`, and `OWNER_IDS`.
 
-2. **Run Locally**
-   ```bash
-   pip install -r requirements.txt
-   python bot.py
-   ```
-
-3. **Run with Docker**
+2. **Run with Docker (Persistent `./data` volume)**
    ```bash
    docker compose up -d --build
    ```
 
-## 🎮 Commands
-- `/start` — Main menu (Add Channel, Add Group, Scan Report, Usage)
-- `/scan` — Run a live security scan on your connected chats
-- `/panel` — Owner & Pseudo-Owner control panel
+3. **Or Run Directly / with `systemd` on Ubuntu VPS**
+   ```bash
+   python3 -m venv venv && source venv/bin/activate
+   pip install -r requirements.txt
+   python bot.py
+   ```

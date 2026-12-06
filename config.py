@@ -5,8 +5,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@").strip()
-MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017").strip()
-DB_NAME = os.getenv("DB_NAME", "protection_bot").strip()
+SQLITE_DB_PATH = os.getenv("SQLITE_DB_PATH", "data/bot_data.db").strip()
 
 _raw_owners = os.getenv("OWNER_IDS", "")
 INITIAL_OWNERS = [
@@ -14,7 +13,15 @@ INITIAL_OWNERS = [
 ]
 
 BOT_BRAND_NAME = os.getenv("BOT_BRAND_NAME", "PROTECTIONBOT").strip()
+SUPPORT_URL = os.getenv("SUPPORT_URL", "").strip() or None
+CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip() or None
 USAGE_VIDEO_URL = os.getenv("USAGE_VIDEO_URL", "").strip() or None
 
 ALERT_MIN_HOURS = float(os.getenv("ALERT_MIN_HOURS", "1"))
 ALERT_MAX_HOURS = float(os.getenv("ALERT_MAX_HOURS", "6"))
+
+ALERT_DELETE_MIN_SEC = int(os.getenv("ALERT_DELETE_MIN_SEC", "60"))
+ALERT_DELETE_MAX_SEC = int(os.getenv("ALERT_DELETE_MAX_SEC", "120"))
+
+BROADCAST_CONCURRENCY = int(os.getenv("BROADCAST_CONCURRENCY", "25"))
+CONNECTION_POOL_SIZE = int(os.getenv("CONNECTION_POOL_SIZE", "64"))
